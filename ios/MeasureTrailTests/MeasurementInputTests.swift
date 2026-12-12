@@ -26,6 +26,12 @@ final class MeasurementInputTests: XCTestCase {
         XCTAssertNil(input.waistMM)
     }
 
+    func testOpenRecordingFormKeepsItsUnitWhenProfilePreferenceChanges() throws {
+        WeightUnit.save("kg")
+        let input = try MeasurementInput.make(weightText: "160", waistText: "", note: "", unit: "jin")
+        XCTAssertEqual(input.weightG, 80_000)
+    }
+
     func testInvalidInputIsRejected() {
         WeightUnit.save("kg")
 

@@ -1,8 +1,10 @@
 import AuthenticationServices
+import SwiftData
 import SwiftUI
 
 struct AuthenticationView: View {
     @Environment(AppModel.self) private var appModel
+    @Environment(\.modelContext) private var modelContext
     @FocusState private var focusedField: Field?
     @State private var username = ""
     @State private var password = ""
@@ -17,13 +19,16 @@ struct AuthenticationView: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 36) {
+                VStack(alignment: .leading, spacing: 24) {
                     brandHeader
                     VStack(alignment: .leading, spacing: 24) {
                         Text("登录量迹")
                             .font(.title2.bold())
                             .accessibilityAddTraits(.isHeader)
                         credentials
+                        if let notice = appModel.authenticationMessage {
+                            Text(notice).font(.callout).foregroundStyle(.secondary)
+                        }
                         if let message {
                             Label(message, systemImage: "exclamationmark.circle")
                                 .font(.footnote)
@@ -32,13 +37,14 @@ struct AuthenticationView: View {
                         }
                         Button { Task { await submit() } } label: {
                             HStack(spacing: 10) {
-                                if isSubmitting { ProgressView().tint(.white) }
+                                if isSubmitting { ProgressView().tint(.secondary) }
                                 Text(isSubmitting ? "正在登录…" : "登录")
                                     .font(.headline)
                             }
                             .frame(maxWidth: .infinity, minHeight: 36)
                         }
                         .buttonStyle(.borderedProminent)
+                        .tint(MeasureTrailStyle.prominentAction)
                         .buttonBorderShape(.roundedRectangle(radius: 16))
                         .controlSize(.large)
                         .disabled(!canSubmit)
@@ -48,9 +54,9 @@ struct AuthenticationView: View {
                 }
                 .frame(maxWidth: 440)
                 .frame(maxWidth: .infinity)
-                .padding(.horizontal, 28)
-                .padding(.top, 32)
-                .padding(.bottom, 32)
+                .padding(.horizontal, 24)
+                .padding(.top, 24)
+                .padding(.bottom, 24)
             }
             .scrollDismissesKeyboard(.interactively)
             .background(Color(uiColor: .systemBackground).ignoresSafeArea())
@@ -60,18 +66,18 @@ struct AuthenticationView: View {
     }
 
     private var brandHeader: some View {
-        VStack(alignment: .leading, spacing: 20) {
+        HStack(spacing: 14) {
             Image("BrandLogo")
                 .resizable()
                 .scaledToFit()
-                .frame(width: 96, height: 96)
-                .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+                .frame(width: 56, height: 56)
+                .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
                 .accessibilityLabel("量迹标志")
                 .accessibilityIdentifier("authentication-logo")
-            VStack(alignment: .leading, spacing: 10) {
-                Text("量迹").font(.largeTitle.bold())
+            VStack(alignment: .leading, spacing: 4) {
+                Text("量迹").font(.title2.weight(.semibold))
                 Text("记录变化，留住属于你的轨迹。")
-                    .font(.body)
+                    .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -129,8 +135,7 @@ struct AuthenticationView: View {
         defer { isSubmitting = false }
         do {
             let session = try await APIClient().login(username: username.trimmingCharacters(in: .whitespacesAndNewlines), password: password)
-            try TokenStore().save(accessToken: session.accessToken, refreshToken: session.refreshToken)
-            appModel.didAuthenticate()
+            try appModel.authenticate(session, context: modelContext)
         } catch { message = error.localizedDescription }
     }
 
@@ -144,8 +149,7 @@ struct AuthenticationView: View {
             let options = try await client.beginPasskeyLogin()
             let credential = try await PasskeyAuthorizationService.shared.authenticate(options: options)
             let session = try await client.finishPasskeyLogin(sessionID: options.sessionId, credential: credential)
-            try TokenStore().save(accessToken: session.accessToken, refreshToken: session.refreshToken)
-            appModel.didAuthenticate()
+            try appModel.authenticate(session, context: modelContext)
         } catch let error as ASAuthorizationError where error.code == .canceled {
             return
         } catch {

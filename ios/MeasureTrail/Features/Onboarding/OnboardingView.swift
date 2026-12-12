@@ -8,7 +8,7 @@ struct OnboardingView: View {
         VStack(alignment: .leading, spacing: 28) {
             Spacer()
             Image(systemName: "point.3.connected.trianglepath.dotted")
-                .font(.system(size: 54, weight: .medium))
+                .font(.largeTitle.weight(.medium))
                 .foregroundStyle(MeasureTrailStyle.ink)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 10) {
@@ -35,7 +35,7 @@ struct OnboardingView: View {
                 appModel.completeOnboarding()
             }
             .buttonStyle(.borderedProminent)
-            .tint(MeasureTrailStyle.accent)
+            .tint(MeasureTrailStyle.prominentAction)
             .controlSize(.large)
             .frame(maxWidth: .infinity)
         }

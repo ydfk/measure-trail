@@ -6,7 +6,15 @@
     {
       "layers" : [
         {
-          "image-name" : "measuretrail-app-icon-default.svg",
+          "image-name-specializations" : [
+            {
+              "value" : "measuretrail-app-icon-default.svg"
+            },
+            {
+              "appearance" : "dark",
+              "value" : "measuretrail-app-icon-dark.svg"
+            }
+          ],
           "name" : "measuretrail-app-icon-default"
         }
       ],

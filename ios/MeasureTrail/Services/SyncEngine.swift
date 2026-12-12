@@ -27,6 +27,7 @@ actor SyncEngine {
         let completed: Set<UUID>
         let upserts: [UUID: APIClient.MeasurementResponse]
         let conflicts: Set<UUID>
+        let failure: String?
     }
 
     private let transport: any SyncTransport
@@ -43,15 +44,14 @@ actor SyncEngine {
         var completed = Set<UUID>()
         var upserts = [UUID: APIClient.MeasurementResponse]()
         var conflicts = Set<UUID>()
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withFullDate]
+        var failure: String?
         for request in requests {
             do {
                 if request.operation == "upsertMeasurement" {
                     if let serverID = request.serverID {
                         upserts[request.mutationID] = try await transport.updateMeasurement(id: serverID, weightG: request.weightG, waistMM: request.waistMM, note: request.note, expectedVersion: request.expectedVersion, mutationID: request.mutationID, accessToken: accessToken)
                     } else {
-                        upserts[request.mutationID] = try await transport.upsertMeasurement(date: formatter.string(from: request.recordedOn), weightG: request.weightG, waistMM: request.waistMM, note: request.note, mutationID: request.mutationID, accessToken: accessToken)
+                        upserts[request.mutationID] = try await transport.upsertMeasurement(date: MeasurementDate.string(request.recordedOn), weightG: request.weightG, waistMM: request.waistMM, note: request.note, mutationID: request.mutationID, accessToken: accessToken)
                     }
                 } else if let serverID = request.serverID {
                     try await transport.deleteMeasurement(id: serverID, expectedVersion: request.expectedVersion, mutationID: request.mutationID, accessToken: accessToken)
@@ -60,9 +60,10 @@ actor SyncEngine {
             } catch APIClient.APIError.conflict {
                 conflicts.insert(request.mutationID)
             } catch {
+                failure = error.localizedDescription
                 break
             }
         }
-        return Result(completed: completed, upserts: upserts, conflicts: conflicts)
+        return Result(completed: completed, upserts: upserts, conflicts: conflicts, failure: failure)
     }
 }

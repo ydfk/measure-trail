@@ -2,6 +2,23 @@ import XCTest
 @testable import MeasureTrail
 
 final class APIContractTests: XCTestCase {
+    func testProfileUsesServerHeightKeyForReadAndWrite() throws {
+        let payload = #"{"heightMm":1750,"targetWeightG":70000,"preferredUnit":"kg","timezone":"Asia/Shanghai"}"#.data(using: .utf8)!
+        let profile = try JSONDecoder().decode(APIClient.ProfileResponse.self, from: payload)
+        XCTAssertEqual(profile.heightMM, 1_750)
+        let encoded = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(profile)) as? [String: Any])
+        XCTAssertEqual(encoded["heightMm"] as? Int, 1_750)
+        XCTAssertNil(encoded["heightMM"])
+        XCTAssertEqual(encoded["targetWeightG"] as? Int, 70_000)
+    }
+
+    func testProfileAllowsClearingHeightAndGoal() throws {
+        let payload = #"{"heightMm":null,"targetWeightG":null,"preferredUnit":"jin","timezone":"Asia/Shanghai"}"#.data(using: .utf8)!
+        let profile = try JSONDecoder().decode(APIClient.ProfileResponse.self, from: payload)
+        XCTAssertNil(profile.heightMM)
+        XCTAssertNil(profile.targetWeightG)
+    }
+
     func testMeasurementChangeDecodesHealthKitFields() throws {
         let payload = """
         {
@@ -24,6 +41,7 @@ final class APIContractTests: XCTestCase {
         XCTAssertEqual(change.healthkitUuid, "sample-weight:sample-waist")
         XCTAssertNil(change.deletedAt)
         XCTAssertEqual(change.weightG, 76_120)
+        XCTAssertEqual(change.waistMM, 810)
     }
 
     func testMeasurementChangeAllowsManualRecordWithoutHealthKitUUID() throws {

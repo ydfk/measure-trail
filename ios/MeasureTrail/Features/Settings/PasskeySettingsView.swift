@@ -47,7 +47,7 @@ struct PasskeySettingsView: View {
                 }
             }
         }
-        .navigationTitle("Passkey")
+        .measureTrailNavigationTitle("Passkey")
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button { editor = .add } label: { Label("添加 Passkey", systemImage: "plus") }

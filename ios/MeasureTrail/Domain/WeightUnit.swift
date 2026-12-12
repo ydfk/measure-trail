@@ -30,9 +30,9 @@ enum WeightUnit {
         value(fromGrams: grams).formatted(.number.precision(.fractionLength(1)))
     }
 
-    static func grams(from input: String) -> Int? {
-        guard let value = Decimal(string: input.replacingOccurrences(of: ",", with: ".")), value > 0 else { return nil }
-        return rounded(value * (current == "jin" ? 500 : 1_000))
+    static func grams(from input: String, unit: String? = nil) -> Int? {
+        guard let value = DecimalInput.parse(input), value > 0, value <= 1_000 else { return nil }
+        return rounded(value * ((unit ?? current) == "jin" ? 500 : 1_000))
     }
 
     private static func rounded(_ value: Decimal) -> Int {

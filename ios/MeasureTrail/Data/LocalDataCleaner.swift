@@ -9,5 +9,6 @@ enum LocalDataCleaner {
         for item in try context.fetch(FetchDescriptor<SyncCheckpoint>()) { context.delete(item) }
         try context.save()
         HealthKitService.shared.clearAccountState()
+        ProfileStore.shared.clear()
     }
 }

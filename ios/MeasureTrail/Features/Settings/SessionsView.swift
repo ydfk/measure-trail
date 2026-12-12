@@ -31,7 +31,7 @@ struct SessionsView: View {
             }
             if let message { Section { Label(message, systemImage: "exclamationmark.circle").foregroundStyle(.secondary) } }
         }
-        .navigationTitle("登录设备")
+        .measureTrailNavigationTitle("登录设备")
         .task { await loadSessions() }
         .refreshable { await loadSessions() }
         .alert("撤销此设备登录？", isPresented: Binding(get: { sessionToRevoke != nil }, set: { if !$0 { sessionToRevoke = nil } })) {

@@ -1,11 +1,16 @@
 import Foundation
 import SwiftData
+import Observation
 
+@Observable
 @MainActor
 final class SyncCoordinator {
     static let shared = SyncCoordinator()
     private let engine: SyncEngine
     private let transport: any SyncTransport
+    private(set) var isSynchronizing = false
+    private(set) var lastError: String?
+    private var needsAnotherPass = false
 
     init(engine: SyncEngine = SyncEngine(), transport: any SyncTransport = APIClient()) {
         self.engine = engine
@@ -13,27 +18,51 @@ final class SyncCoordinator {
     }
 
     func synchronize(context: ModelContext) async {
+        if isSynchronizing { needsAnotherPass = true; return }
+        isSynchronizing = true
+        defer { isSynchronizing = false }
+        repeat {
+            needsAnotherPass = false
+            do { try await synchronizeOnce(context: context) }
+            catch { lastError = error.localizedDescription }
+        } while needsAnotherPass && TokenStore().hasSession
+    }
+
+    private func synchronizeOnce(context: ModelContext) async throws {
         guard let session = TokenStore().session() else { return }
-        let mutations = (try? context.fetch(FetchDescriptor<PendingMutation>(sortBy: [SortDescriptor(\PendingMutation.createdAt)]))) ?? []
-        let cached = (try? context.fetch(FetchDescriptor<CachedMeasurement>())) ?? []
+        lastError = nil
+        let owner = UserDefaults.standard.string(forKey: "cachedAccountOwner")
+        let mutations = try context.fetch(FetchDescriptor<PendingMutation>(sortBy: [SortDescriptor(\PendingMutation.createdAt)]))
+        let cached = try context.fetch(FetchDescriptor<CachedMeasurement>())
         let requests = mutations.compactMap { mutation -> SyncEngine.Request? in
-            guard let measurement = cached.first(where: { $0.id == mutation.measurementID }) else { return nil }
+            guard let measurement = cached.first(where: { $0.id == mutation.measurementID }), measurement.syncState != "conflict" else { return nil }
             return SyncEngine.Request(mutationID: mutation.id, recordedOn: measurement.recordedOn, weightG: measurement.weightG, waistMM: measurement.waistMM, note: measurement.note, operation: mutation.operation, serverID: measurement.serverID, expectedVersion: mutation.expectedVersion)
         }
         let result = await engine.synchronize(requests, accessToken: session.accessToken)
-        for mutation in mutations where result.completed.contains(mutation.id) { context.delete(mutation) }
+        guard TokenStore().hasSession, UserDefaults.standard.string(forKey: "cachedAccountOwner") == owner else { return }
+        let currentPending = try context.fetch(FetchDescriptor<PendingMutation>())
+        let remainingIDs = Set(currentPending.filter { !result.completed.contains($0.id) }.map(\.measurementID))
+        for mutation in currentPending where result.completed.contains(mutation.id) { context.delete(mutation) }
         for request in requests where result.completed.contains(request.mutationID) {
             guard let measurement = cached.first(where: { $0.id == mutations.first(where: { $0.id == request.mutationID })?.measurementID }) else { continue }
-            if let remote = result.upserts[request.mutationID] { measurement.serverID = remote.id; measurement.version = remote.version }
+            if let remote = result.upserts[request.mutationID] {
+                measurement.serverID = remote.id
+                measurement.version = remote.version
+                for pending in currentPending where pending.measurementID == measurement.id && !result.completed.contains(pending.id) {
+                    pending.expectedVersion = remote.version
+                }
+            }
+            if request.operation == "deleteMeasurement", !remainingIDs.contains(measurement.id) { context.delete(measurement) }
         }
         let synchronizedDates = Set(requests.filter { result.completed.contains($0.mutationID) && $0.operation == "upsertMeasurement" }.map(\.recordedOn))
-        for measurement in cached where synchronizedDates.contains(measurement.recordedOn) { measurement.syncState = "synced" }
+        for measurement in cached where synchronizedDates.contains(measurement.recordedOn) && !remainingIDs.contains(measurement.id) { measurement.syncState = "synced" }
         do {
             try await captureConflicts(result.conflicts, mutations: mutations, requests: requests, cached: cached, context: context, accessToken: session.accessToken)
             try context.save()
+            if let failure = result.failure { lastError = failure; return }
             try await pullChanges(context: context, accessToken: session.accessToken)
         } catch {
-            return
+            lastError = error.localizedDescription
         }
     }
 
@@ -67,11 +96,13 @@ final class SyncCoordinator {
     }
 
     private func pullChanges(context: ModelContext, accessToken: String) async throws {
+        let owner = UserDefaults.standard.string(forKey: "cachedAccountOwner")
         let checkpoint = try checkpoint(context: context)
         var cursor = checkpoint.measurementCursor
         while true {
             let page = try await engine.pullChanges(cursor: cursor.isEmpty ? nil : cursor, accessToken: accessToken)
-            guard !page.hasMore || page.nextCursor != cursor else { throw SyncError.stalledCursor }
+            guard TokenStore().hasSession, UserDefaults.standard.string(forKey: "cachedAccountOwner") == owner else { return }
+            guard !page.hasMore || (page.nextCursor != nil && page.nextCursor != cursor) else { throw SyncError.stalledCursor }
             try apply(page.measurements, context: context)
             if let nextCursor = page.nextCursor { checkpoint.measurementCursor = nextCursor }
             try context.save()
@@ -88,8 +119,8 @@ final class SyncCoordinator {
         return created
     }
 
-    private func apply(_ changes: [APIClient.MeasurementChange], context: ModelContext) throws {
-        let cached = try context.fetch(FetchDescriptor<CachedMeasurement>())
+    func apply(_ changes: [APIClient.MeasurementChange], context: ModelContext) throws {
+        var cached = try context.fetch(FetchDescriptor<CachedMeasurement>())
         let pending = try context.fetch(FetchDescriptor<PendingMutation>())
         let pendingMeasurementIDs = Set(pending.map(\.measurementID))
         for change in changes {
@@ -97,11 +128,14 @@ final class SyncCoordinator {
                 guard SyncMergePolicy.shouldApplyRemoteChange(localVersion: local.version, hasPendingLocalMutation: pendingMeasurementIDs.contains(local.id), remoteVersion: change.version) else { continue }
                 if change.deletedAt != nil {
                     context.delete(local)
+                    cached.removeAll { $0.id == local.id }
                     continue
                 }
                 try update(local, from: change)
             } else if change.deletedAt == nil {
-                context.insert(try measurement(from: change))
+                let inserted = try measurement(from: change)
+                context.insert(inserted)
+                cached.append(inserted)
             }
         }
     }
@@ -126,19 +160,15 @@ final class SyncCoordinator {
     }
 
     private func localDate(_ value: String) -> Date? {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withFullDate]
-        return formatter.date(from: value)
+        MeasurementDate.parse(value)
     }
 
     private func dateString(_ value: Date) -> String {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withFullDate]
-        return formatter.string(from: value)
+        MeasurementDate.string(value)
     }
 
     private func timestamp(_ value: String) -> Date? {
-        ISO8601DateFormatter().date(from: value)
+        MeasurementDate.timestamp(value)
     }
 }
 

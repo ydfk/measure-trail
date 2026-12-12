@@ -1,7 +1,7 @@
 # AppIcon import kit
 
-`AppIcon.icon` is the completed Icon Composer document for this brand. It embeds the Default SVG as its editable vector source; Icon Composer automatically renders the Default, Dark, and Mono system appearances. The numeric SVG prefixes are the z-order from back to front and remain the editable source of truth.
+`AppIcon.icon` is the Icon Composer document for this brand. It embeds the Default and Dark SVGs as editable vector sources, with explicit appearance variants; Icon Composer renders the system appearances and derives Mono from the default artwork. Keep this document in sync with `ios/MeasureTrail/Resources/AppIcon.icon`, which is the app's build input.
 
-To rebuild the document, import `../exports/measuretrail-app-icon-default.svg` as the base image. The matching Dark and Mono SVG/PNG exports are review references and optional future annotations; do not replace the shared base source solely to preview another appearance. Let Icon Composer apply the system enclosure mask and Liquid Glass properties. Do not add shadows, blur, gradients, or a rounded-square mask to these sources.
+To rebuild the document, import `../exports/measuretrail-app-icon-default.svg` as the base image and `../exports/measuretrail-app-icon-dark.svg` as its Dark appearance variant. Keep both entries in the layer's `image-name-specializations` array. The Mono SVG/PNG exports remain review references. Let Icon Composer apply the system enclosure mask and Liquid Glass properties. Do not add shadows, blur, gradients, or a rounded-square mask to these sources.
 
-The flat 1024×1024 validation exports live in `../exports/`. This import kit is intentionally separate from the eventual Xcode project, which is created in Phase 5.
+The flat 1024×1024 validation exports live in `../exports/`.

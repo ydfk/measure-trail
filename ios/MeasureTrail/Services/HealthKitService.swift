@@ -147,7 +147,7 @@ import SwiftData
     }
 
     private func apply(_ remote: APIClient.MeasurementChange, context: ModelContext) throws {
-        guard let recordedOn = parseDate(remote.recordedOn), let updatedAt = ISO8601DateFormatter().date(from: remote.updatedAt) else { return }
+        guard let recordedOn = parseDate(remote.recordedOn), let updatedAt = MeasurementDate.timestamp(remote.updatedAt) else { return }
         let cached = try context.fetch(FetchDescriptor<CachedMeasurement>())
         if let local = cached.first(where: { $0.serverID == remote.id }) {
             guard local.syncState == "synced", !local.isDeleted else { return }
@@ -207,9 +207,7 @@ import SwiftData
     }
 
     private func parseDate(_ value: String) -> Date? {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withFullDate]
-        return formatter.date(from: value)
+        MeasurementDate.parse(value)
     }
 
     private nonisolated static func isMeasureTrailSample(_ sample: HKSample) -> Bool {

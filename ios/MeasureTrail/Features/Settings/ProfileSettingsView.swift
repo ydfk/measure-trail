@@ -1,51 +1,64 @@
 import SwiftUI
 
 struct ProfileSettingsView: View {
+    @Environment(AppModel.self) private var appModel
+    @FocusState private var focusedField: Field?
+    private enum Field { case height, targetWeight, timezone }
     @State private var height = ""
     @State private var targetWeight = ""
     @State private var preferredUnit = "kg"
     @State private var timezone = TimeZone.current.identifier
     @State private var isLoading = true
     @State private var isSaving = false
+    @State private var hasLoaded = false
     @State private var message: String?
 
     var body: some View {
         Form {
             Section("显示单位") {
-                Picker("体重单位", selection: $preferredUnit) {
+                Picker("体重单位", selection: Binding(get: { preferredUnit }, set: changeUnit)) {
                     Text("公斤（kg）").tag("kg")
                     Text("斤").tag("jin")
                 }
                 .pickerStyle(.segmented)
-                .onChange(of: preferredUnit) { previous, current in
-                    guard let optionalGrams = weightInGrams(targetWeight, unit: previous), let grams = optionalGrams else { return }
-                    targetWeight = displayWeight(grams, unit: current)
-                }
             }
             Section("个人目标") {
-                TextField("身高（cm，可选）", text: $height).keyboardType(.decimalPad)
-                TextField("目标体重（可选）", text: $targetWeight).keyboardType(.decimalPad)
-                TextField("时区", text: $timezone).textInputAutocapitalization(.never).autocorrectionDisabled()
+                LabeledContent("身高（cm）") {
+                    TextField("身高（cm，可选）", text: $height).keyboardType(.decimalPad).multilineTextAlignment(.trailing).focused($focusedField, equals: .height).accessibilityIdentifier("profile-height")
+                }
+                LabeledContent("目标体重（\(preferredUnit == "jin" ? "斤" : "kg")）") {
+                    TextField("目标体重（\(preferredUnit == "jin" ? "斤" : "kg")，可选）", text: $targetWeight).keyboardType(.decimalPad).multilineTextAlignment(.trailing).focused($focusedField, equals: .targetWeight).accessibilityIdentifier("profile-target-weight")
+                }
+                LabeledContent("时区") {
+                    TextField("时区", text: $timezone).textInputAutocapitalization(.never).autocorrectionDisabled().multilineTextAlignment(.trailing).focused($focusedField, equals: .timezone)
+                }
             }
             Section {
-                Text("身高只用于在概览中计算 BMI；目标体重只用于显示进度。它们不是医疗建议。")
+                Text("身高用于计算 BMI 和腰高比；目标体重用于展示目标差值。")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
             if let message {
                 Section { Label(message, systemImage: "exclamationmark.circle").foregroundStyle(.secondary) }
             }
+            if !hasLoaded && !isLoading {
+                Section { Button("重新读取资料") { Task { await load() } } }
+            }
         }
-        .navigationTitle("资料与目标")
+        .disabled(isLoading || isSaving)
+        .measureTrailNavigationTitle("资料与目标")
         .overlay { if isLoading { ProgressView("正在读取资料") } }
-        .toolbar { ToolbarItem(placement: .confirmationAction) { Button(isSaving ? "保存中" : "保存") { Task { await save() } }.disabled(isLoading || isSaving) } }
+        .toolbar { ToolbarItem(placement: .confirmationAction) { Button(isSaving ? "保存中" : "保存") { Task { await save() } }.disabled(isLoading || isSaving || !hasLoaded) } }
         .task { await load() }
     }
 
     private func load() async {
-        guard let session = TokenStore().session() else { message = "本地登录状态已失效。"; isLoading = false; return }
+        isLoading = true
+        message = nil
+        guard let session = TokenStore().session() else { appModel.expireSession(); isLoading = false; return }
         do {
             apply(try await APIClient().profile(accessToken: session.accessToken))
+            hasLoaded = true
         } catch {
             message = error.localizedDescription
         }
@@ -53,8 +66,10 @@ struct ProfileSettingsView: View {
     }
 
     private func save() async {
-        guard let session = TokenStore().session() else { message = "本地登录状态已失效。"; return }
-        guard let heightMM = heightInMillimeters(height), let targetWeightG = weightInGrams(targetWeight, unit: preferredUnit), !timezone.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        guard !isSaving, hasLoaded else { return }
+        focusedField = nil
+        guard let session = TokenStore().session() else { appModel.expireSession(); return }
+        guard let heightMM = ProfileInput.heightInMillimeters(height), let targetWeightG = ProfileInput.weightInGrams(targetWeight, unit: preferredUnit), TimeZone(identifier: timezone.trimmingCharacters(in: .whitespacesAndNewlines)) != nil else {
             message = "请检查身高、目标体重和时区。"
             return
         }
@@ -69,33 +84,18 @@ struct ProfileSettingsView: View {
     }
 
     private func apply(_ profile: APIClient.ProfileResponse) {
-        WeightUnit.save(profile.preferredUnit)
+        ProfileStore.shared.apply(profile)
         preferredUnit = profile.preferredUnit
-        height = profile.heightMM.map { displayHeight($0) } ?? ""
-        targetWeight = profile.targetWeightG.map { displayWeight($0, unit: profile.preferredUnit) } ?? ""
+        height = profile.heightMM.map { ProfileInput.displayHeight($0) } ?? ""
+        targetWeight = profile.targetWeightG.map { ProfileInput.displayWeight($0, unit: profile.preferredUnit) } ?? ""
         timezone = profile.timezone
     }
 
-    private func heightInMillimeters(_ value: String) -> Int?? {
-        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return .some(nil) }
-        guard let centimeters = Decimal(string: trimmed.replacingOccurrences(of: ",", with: ".")) else { return nil }
-        let millimeters = rounded(centimeters * 10)
-        return (500...3_000).contains(millimeters) ? .some(millimeters) : nil
+    private func changeUnit(_ unit: String) {
+        if let optionalGrams = ProfileInput.weightInGrams(targetWeight, unit: preferredUnit), let grams = optionalGrams {
+            targetWeight = ProfileInput.displayWeight(grams, unit: unit)
+        }
+        preferredUnit = unit
     }
 
-    private func weightInGrams(_ value: String, unit: String) -> Int?? {
-        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return .some(nil) }
-        guard let weight = Decimal(string: trimmed.replacingOccurrences(of: ",", with: ".")) else { return nil }
-        let grams = rounded(weight * (unit == "jin" ? 500 : 1_000))
-        return (10_000...500_000).contains(grams) ? .some(grams) : nil
-    }
-
-    private func rounded(_ value: Decimal) -> Int {
-        NSDecimalNumber(decimal: value).rounding(accordingToBehavior: NSDecimalNumberHandler(roundingMode: .plain, scale: 0, raiseOnExactness: false, raiseOnOverflow: false, raiseOnUnderflow: false, raiseOnDivideByZero: false)).intValue
-    }
-
-    private func displayHeight(_ millimeters: Int) -> String { Double(millimeters).formatted(.number.precision(.fractionLength(1))) }
-    private func displayWeight(_ grams: Int, unit: String) -> String { (Double(grams) / (unit == "jin" ? 500 : 1_000)).formatted(.number.precision(.fractionLength(1))) }
 }

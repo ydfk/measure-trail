@@ -67,7 +67,7 @@ struct AccountCredentialsView: View {
                 }
             }
         }
-        .navigationTitle("用户名与密码")
+        .measureTrailNavigationTitle("用户名与密码")
         .disabled(isLoading || isSaving)
         .overlay {
             if isLoading { ProgressView("正在读取账号…") }

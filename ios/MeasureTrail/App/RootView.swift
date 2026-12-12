@@ -16,5 +16,7 @@ struct RootView: View {
                 MainTabView()
             }
         }
+        .tint(MeasureTrailStyle.accent)
+        .onReceive(NotificationCenter.default.publisher(for: .sessionExpired)) { _ in appModel.expireSession() }
     }
 }

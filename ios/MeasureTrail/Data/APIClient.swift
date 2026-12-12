@@ -10,20 +10,24 @@ struct APIClient: Sendable {
         case invalidEndpoint
         case conflict(String)
         case rejected(String)
+        case unauthorized
 
         var errorDescription: String? {
             switch self {
             case .invalidEndpoint: "服务地址无效。"
             case .conflict(let message): message
             case .rejected(let message): message
+            case .unauthorized: "登录已失效，请重新登录。"
             }
         }
     }
 
     let baseURL: URL?
+    let session: URLSession
 
-    init(baseURL: URL? = AppConfiguration.apiBaseURL) {
+    init(baseURL: URL? = AppConfiguration.apiBaseURL, session: URLSession = .shared) {
         self.baseURL = baseURL
+        self.session = session
     }
 
     func health() async throws {
@@ -55,6 +59,11 @@ struct APIClient: Sendable {
         let targetWeightG: Int?
         let preferredUnit: String
         let timezone: String
+
+        enum CodingKeys: String, CodingKey {
+            case heightMM = "heightMm"
+            case targetWeightG, preferredUnit, timezone
+        }
     }
 
     struct SessionInfo: Decodable, Identifiable, Sendable {
@@ -79,6 +88,11 @@ struct APIClient: Sendable {
         let version: Int
         let deletedAt: String?
         let updatedAt: String
+
+        enum CodingKeys: String, CodingKey {
+            case id, recordedOn, weightG, note, source, healthkitUuid, version, deletedAt, updatedAt
+            case waistMM = "waistMm"
+        }
     }
 
     struct MeasurementChangePage: Decodable, Sendable {
@@ -88,21 +102,21 @@ struct APIClient: Sendable {
     }
 
     func upsertMeasurement(date: String, weightG: Int, waistMM: Int?, note: String, mutationID: UUID, accessToken: String) async throws -> MeasurementResponse {
-        struct Payload: Encodable { let weightG: Int; let waistMM: Int?; let note: String; let clientMutationId: String }
+        struct Payload: Encodable { let weightG: Int; let waistMm: Int?; let note: String; let clientMutationId: String }
         guard let baseURL, let url = URL(string: "/api/v1/measurements/by-date/\(date)", relativeTo: baseURL) else { throw APIError.invalidEndpoint }
         var request = URLRequest(url: url)
         request.httpMethod = "PUT"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
-        request.httpBody = try JSONEncoder().encode(Payload(weightG: weightG, waistMM: waistMM, note: note, clientMutationId: mutationID.uuidString))
+        request.httpBody = try JSONEncoder().encode(Payload(weightG: weightG, waistMm: waistMM, note: note, clientMutationId: mutationID.uuidString))
         let (data, httpResponse) = try await authorizedData(for: request, accessToken: accessToken)
         guard (200...299).contains(httpResponse.statusCode) else { throw responseError(data, statusCode: httpResponse.statusCode, fallback: "记录尚未同步。") }
         return try JSONDecoder().decode(MeasurementResponse.self, from: data)
     }
 
     func importHealthKitMeasurement(recordedOn: String, weightG: Int, waistMM: Int?, healthKitUUID: String, mutationID: UUID, accessToken: String) async throws -> MeasurementChange {
-        struct Payload: Encodable { let recordedOn: String; let weightG: Int; let waistMM: Int?; let healthkitUuid: String; let clientMutationId: String }
-        return try await sendAuthorized(path: "/api/v1/measurements/healthkit", body: Payload(recordedOn: recordedOn, weightG: weightG, waistMM: waistMM, healthkitUuid: healthKitUUID, clientMutationId: mutationID.uuidString), accessToken: accessToken)
+        struct Payload: Encodable { let recordedOn: String; let weightG: Int; let waistMm: Int?; let healthkitUuid: String; let clientMutationId: String }
+        return try await sendAuthorized(path: "/api/v1/measurements/healthkit", body: Payload(recordedOn: recordedOn, weightG: weightG, waistMm: waistMM, healthkitUuid: healthKitUUID, clientMutationId: mutationID.uuidString), accessToken: accessToken)
     }
 
     func deleteMeasurement(id: String, expectedVersion: Int, mutationID: UUID, accessToken: String) async throws {
@@ -118,13 +132,13 @@ struct APIClient: Sendable {
     }
 
     func updateMeasurement(id: String, weightG: Int, waistMM: Int?, note: String, expectedVersion: Int, mutationID: UUID, accessToken: String) async throws -> MeasurementResponse {
-        struct Payload: Encodable { let weightG: Int; let waistMM: Int?; let note: String; let expectedVersion: Int; let clientMutationId: String }
+        struct Payload: Encodable { let weightG: Int; let waistMm: Int?; let note: String; let expectedVersion: Int; let clientMutationId: String }
         guard let baseURL, let url = URL(string: "/api/v1/measurements/\(id)", relativeTo: baseURL) else { throw APIError.invalidEndpoint }
         var request = URLRequest(url: url)
         request.httpMethod = "PATCH"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
-        request.httpBody = try JSONEncoder().encode(Payload(weightG: weightG, waistMM: waistMM, note: note, expectedVersion: expectedVersion, clientMutationId: mutationID.uuidString))
+        request.httpBody = try JSONEncoder().encode(Payload(weightG: weightG, waistMm: waistMM, note: note, expectedVersion: expectedVersion, clientMutationId: mutationID.uuidString))
         let (data, httpResponse) = try await authorizedData(for: request, accessToken: accessToken)
         guard (200...299).contains(httpResponse.statusCode) else { throw responseError(data, statusCode: httpResponse.statusCode, fallback: "编辑尚未同步。") }
         return try JSONDecoder().decode(MeasurementResponse.self, from: data)
@@ -229,13 +243,12 @@ struct APIClient: Sendable {
     }
 
     func updateProfile(heightMM: Int?, targetWeightG: Int?, preferredUnit: String, timezone: String, accessToken: String) async throws -> ProfileResponse {
-        struct Payload: Encodable { let heightMM: Int?; let targetWeightG: Int?; let preferredUnit: String; let timezone: String }
         guard let baseURL, let url = URL(string: "/api/v1/profile", relativeTo: baseURL) else { throw APIError.invalidEndpoint }
         var request = URLRequest(url: url)
         request.httpMethod = "PATCH"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
-        request.httpBody = try JSONEncoder().encode(Payload(heightMM: heightMM, targetWeightG: targetWeightG, preferredUnit: preferredUnit, timezone: timezone))
+        request.httpBody = try JSONEncoder().encode(ProfileResponse(heightMM: heightMM, targetWeightG: targetWeightG, preferredUnit: preferredUnit, timezone: timezone))
         let (data, httpResponse) = try await authorizedData(for: request, accessToken: accessToken)
         guard (200...299).contains(httpResponse.statusCode) else {
             throw APIError.rejected((try? JSONDecoder().decode(Problem.self, from: data))?.detail ?? "资料未保存。")
@@ -258,11 +271,13 @@ struct APIClient: Sendable {
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONEncoder().encode(body)
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await session.data(for: request)
         guard let httpResponse = response as? HTTPURLResponse else { throw APIError.rejected("服务响应无效。") }
         guard (200...299).contains(httpResponse.statusCode) else {
-            let problem = try? JSONDecoder().decode(Problem.self, from: data)
-            throw APIError.rejected(problem?.detail ?? "请求未完成（\(httpResponse.statusCode)）。")
+            if httpResponse.statusCode == 401, path != "/api/v1/auth/refresh" {
+                throw APIError.rejected((try? JSONDecoder().decode(Problem.self, from: data))?.detail ?? "用户名或密码不正确。")
+            }
+            throw responseError(data, statusCode: httpResponse.statusCode, fallback: "请求未完成（\(httpResponse.statusCode)）。")
         }
         if Response.self == EmptyResponse.self { return EmptyResponse() as! Response }
         return try JSONDecoder().decode(Response.self, from: data)
@@ -282,20 +297,34 @@ struct APIClient: Sendable {
 
     func authorizedData(for request: URLRequest, accessToken: String) async throws -> (Data, HTTPURLResponse) {
         let first = try await execute(request)
-        guard first.1.statusCode == 401 else { return first }
+        guard first.1.statusCode == 401, !isPasswordRejection(first.0, request: request) else { return first }
         var retry = request
-        retry.setValue("Bearer \(try await SessionRefresher.shared.accessToken(replacing: accessToken))", forHTTPHeaderField: "Authorization")
-        return try await execute(retry)
+        let refreshedToken = try await SessionRefresher.shared.accessToken(replacing: accessToken, client: self)
+        retry.setValue("Bearer \(refreshedToken)", forHTTPHeaderField: "Authorization")
+        let response = try await execute(retry)
+        if response.1.statusCode == 401, !isPasswordRejection(response.0, request: request) {
+            await SessionRefresher.shared.invalidate(accessToken: refreshedToken)
+            throw APIError.unauthorized
+        }
+        return response
+    }
+
+    private func isPasswordRejection(_ data: Data, request: URLRequest) -> Bool {
+        request.url?.path == "/api/v1/account/credentials" && request.httpMethod == "PATCH" &&
+            (try? JSONDecoder().decode(Problem.self, from: data))?.detail == "当前密码不正确"
     }
 
     func execute(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await session.data(for: request)
         guard let httpResponse = response as? HTTPURLResponse else { throw APIError.rejected("服务响应无效。") }
         return (data, httpResponse)
     }
 
     func responseError(_ data: Data, statusCode: Int, fallback: String) -> APIError {
         let problem = try? JSONDecoder().decode(Problem.self, from: data)
+        if statusCode == 401 {
+            return problem?.detail == "当前密码不正确" ? .rejected("当前密码不正确") : .unauthorized
+        }
         let message: String
         if statusCode == 422 {
             let fields = problem?.errors?.compactMap(\.location).filter { !$0.isEmpty }.joined(separator: "、") ?? ""

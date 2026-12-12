@@ -2,28 +2,36 @@ import SwiftData
 import SwiftUI
 
 struct HistoryView: View {
+    @Environment(AppModel.self) private var appModel
+    @AppStorage("preferredWeightUnit") private var preferredUnit = WeightUnit.defaultUnit
     @Environment(\.modelContext) private var modelContext
-    @Query(sort: \CachedMeasurement.recordedOn, order: .reverse) private var measurements: [CachedMeasurement]
-    @State private var showingRecord = false
+    @State private var pager = HistoryPager()
+    @State private var dateFilter = HistoryDateFilter.all
+    @State private var revision = 0
+    @State private var destination: HistoryDestination?
     @State private var selectedFilter = HistoryFilter.all
     @State private var searchText = ""
-    @State private var visibleCount = HistoryPagination.pageSize
+    @State private var isSearching = false
+    @State private var errorMessage: String?
 
-    private var visibleMeasurements: [CachedMeasurement] { measurements.filter { !$0.isDeleted || $0.syncState == "conflict" } }
-    private var filteredMeasurements: [CachedMeasurement] {
-        visibleMeasurements.filter { measurement in
-            selectedFilter.matches(recordedOn: measurement.recordedOn, waistMM: measurement.waistMM, note: measurement.note) && matchesSearch(measurement)
-        }
+    private var criteria: HistoryCriteria {
+        HistoryCriteria(dates: dateFilter, content: selectedFilter, search: searchText, unit: preferredUnit)
     }
-    private var pagedMeasurements: [CachedMeasurement] { Array(filteredMeasurements.prefix(visibleCount)) }
-    private var hasMorePages: Bool { pagedMeasurements.count < filteredMeasurements.count }
 
     var body: some View {
         NavigationStack {
             Group {
-                if visibleMeasurements.isEmpty {
+                if pager.isLoading && pager.measurements.isEmpty {
+                    ProgressView("正在读取历史记录…")
+                } else if let message = pager.errorMessage {
+                    ContentUnavailableView {
+                        Label("历史记录读取失败", systemImage: "exclamationmark.triangle")
+                    } description: { Text(message) } actions: {
+                        Button("重试") { revision += 1 }
+                    }
+                } else if pager.totalCount == 0 {
                     ContentUnavailableView("还没有历史记录", systemImage: "list.bullet.rectangle", description: Text("每次记录都会在这里沉淀为清晰的时间线。"))
-                } else if filteredMeasurements.isEmpty {
+                } else if pager.measurements.isEmpty {
                     ContentUnavailableView {
                         Label("没有符合条件的记录", systemImage: "line.3.horizontal.decrease.circle")
                     } description: {
@@ -31,143 +39,168 @@ struct HistoryView: View {
                     } actions: {
                         Button("清除筛选") {
                             selectedFilter = .all
+                            dateFilter = .all
                             searchText = ""
                         }
                     }
                 } else {
                     List {
-                        ForEach(pagedMeasurements) { measurement in
-                            NavigationLink { MeasurementDetailView(measurement: measurement) } label: { MeasurementRow(measurement: measurement) }
-                                .onAppear { loadNextPageIfNeeded(appearing: measurement) }
+                        if dateFilter != .all {
+                            Button { destination = .dates } label: {
+                                Label(dateFilter.title, systemImage: "calendar")
+                                    .font(.subheadline)
+                            }
+                            .accessibilityIdentifier("history-active-dates")
+                        }
+                        ForEach(pager.measurements) { measurement in
+                            Button { open(measurement) } label: {
+                                MeasurementRow(measurement: measurement)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("history-record-\(MeasurementDate.string(measurement.recordedOn))")
+                            .accessibilityHint(measurement.syncState == "conflict" ? "处理这条记录的同步冲突" : "直接编辑这条记录")
+                            .deleteDisabled(SyncCoordinator.shared.isSynchronizing)
+                            .onAppear { loadNextPageIfNeeded(appearing: measurement) }
                         }
                         .onDelete(perform: delete)
-                        if hasMorePages {
+                        if pager.hasMore {
                             HStack(spacing: 10) {
                                 ProgressView()
-                                Text("继续向下滑动以加载更多")
+                                Text("正在加载更多记录…")
                             }
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity, alignment: .center)
                             .listRowSeparator(.hidden)
                             .accessibilityLabel("继续滑动可加载更多历史记录")
-                        } else if filteredMeasurements.count > HistoryPagination.pageSize {
-                            Text("已显示全部 \(filteredMeasurements.count) 条记录")
+                            .task { await pager.loadMore(context: modelContext) }
+                        } else if pager.measurements.count > HistoryPagination.pageSize {
+                            Text("已显示全部 \(pager.measurements.count) 条记录")
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
                                 .frame(maxWidth: .infinity, alignment: .center)
                                 .listRowSeparator(.hidden)
                         }
                     }
+                    .id(criteria)
                 }
             }
-            .navigationTitle("历史")
-            .searchable(text: $searchText, prompt: "搜索备注、日期或数值")
-            .onChange(of: selectedFilter) { _, _ in resetPagination() }
-            .onChange(of: searchText) { _, _ in resetPagination() }
+            .listStyle(.insetGrouped)
+            .measureTrailNavigationTitle("历史")
+            .modifier(HistorySearch(text: $searchText, isPresented: $isSearching))
+            .onChange(of: isSearching) { _, active in if !active { searchText = "" } }
+            .task(id: HistoryRequest(criteria: criteria, revision: revision)) {
+                await pager.reload(context: modelContext, criteria: criteria)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: ModelContext.didSave, object: modelContext)) { _ in
+                revision += 1
+            }
             .toolbar {
-                ToolbarItemGroup(placement: .primaryAction) {
+                ToolbarItem(placement: .topBarLeading) {
                     Menu {
+                        Button("搜索记录", systemImage: "magnifyingglass") { isSearching = true }
+                        Button("日期范围", systemImage: "calendar") { destination = .dates }
+                        if dateFilter != .all {
+                            Button("清除日期筛选", systemImage: "xmark.circle") { dateFilter = .all }
+                        }
                         Picker("筛选记录", selection: $selectedFilter) {
                             ForEach(HistoryFilter.allCases) { filter in
                                 Label(filter.title, systemImage: filter.symbol).tag(filter)
                             }
                         }
                     } label: {
-                        Image(systemName: selectedFilter == .all ? "line.3.horizontal.decrease.circle" : "line.3.horizontal.decrease.circle.fill")
+                        Image(systemName: selectedFilter == .all && dateFilter == .all ? "line.3.horizontal.decrease" : "line.3.horizontal.decrease.circle.fill")
                     }
-                    .accessibilityLabel("筛选历史记录")
-                    Button { showingRecord = true } label: { Label("补记", systemImage: "plus") }
+                    .accessibilityLabel("筛选与搜索")
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button { destination = .record(RecordingDestination(date: .now)) } label: { Label("补记", systemImage: "plus") }
+                        .labelStyle(.iconOnly)
                 }
             }
-            .sheet(isPresented: $showingRecord) { RecordSheet() }
+            .sheet(item: $destination) { destination in
+                switch destination {
+                case .dates:
+                    HistoryDateFilterSheet(selection: dateFilter, oldestDate: pager.oldestDate, newestDate: pager.newestDate) { dateFilter = $0 }
+                case .record(let recording):
+                    RecordSheet(measurement: recording.measurement, initialDate: recording.date)
+                case .conflict(let measurement, let conflict):
+                    ConflictResolutionSheet(measurement: measurement, conflict: conflict)
+                }
+            }
+            .refreshable {
+                await SyncCoordinator.shared.synchronize(context: modelContext)
+                revision += 1
+            }
+            .alert("操作未完成", isPresented: Binding(get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } })) {
+                Button("好") { errorMessage = nil }
+            } message: { Text(errorMessage ?? "") }
         }
+    }
+
+    private func open(_ measurement: CachedMeasurement) {
+        do {
+            let measurementID = measurement.id
+            let descriptor = FetchDescriptor<SyncConflict>(predicate: #Predicate { $0.measurementID == measurementID })
+            if let conflict = try modelContext.fetch(descriptor).first {
+                destination = .conflict(measurement, conflict)
+            } else {
+                destination = .record(RecordingDestination(date: measurement.recordedOn, measurement: measurement))
+            }
+        } catch { errorMessage = error.localizedDescription }
     }
 
     private func delete(at offsets: IndexSet) {
-        for index in offsets {
-            let measurement = pagedMeasurements[index]
-            if measurement.syncState == "pending" {
+        guard !SyncCoordinator.shared.isSynchronizing else { return }
+        guard TokenStore().hasSession else { appModel.expireSession(); return }
+        guard !offsets.contains(where: { pager.measurements[$0].syncState == "conflict" }) else {
+            errorMessage = "请先处理记录的同步冲突，再删除。"
+            return
+        }
+        do {
+            for index in offsets {
+                let measurement = pager.measurements[index]
                 let measurementID = measurement.id
                 let descriptor = FetchDescriptor<PendingMutation>(predicate: #Predicate { $0.measurementID == measurementID })
-                for mutation in (try? modelContext.fetch(descriptor)) ?? [] { modelContext.delete(mutation) }
-                modelContext.delete(measurement)
-            } else {
-                measurement.isDeleted = true
-                measurement.syncState = "pendingDelete"
-                modelContext.insert(PendingMutation(operation: "deleteMeasurement", measurementID: measurement.id, recordedOn: measurement.recordedOn, expectedVersion: measurement.version))
+                for mutation in try modelContext.fetch(descriptor) { modelContext.delete(mutation) }
+                if measurement.serverID == nil {
+                    modelContext.delete(measurement)
+                } else {
+                    measurement.isDeleted = true
+                    measurement.syncState = "pendingDelete"
+                    modelContext.insert(PendingMutation(operation: "deleteMeasurement", measurementID: measurement.id, recordedOn: measurement.recordedOn, expectedVersion: measurement.version))
+                }
             }
+            try modelContext.save()
+            Task { await SyncCoordinator.shared.synchronize(context: modelContext) }
+        } catch {
+            modelContext.rollback()
+            errorMessage = error.localizedDescription
         }
-        try? modelContext.save()
-    }
-
-    private func resetPagination() {
-        visibleCount = HistoryPagination.pageSize
     }
 
     private func loadNextPageIfNeeded(appearing measurement: CachedMeasurement) {
-        let loadThreshold = pagedMeasurements.suffix(3).map(\.id)
-        guard loadThreshold.contains(measurement.id), hasMorePages else { return }
-        visibleCount = HistoryPagination.nextVisibleCount(current: visibleCount, total: filteredMeasurements.count)
-    }
-
-    private func matchesSearch(_ measurement: CachedMeasurement) -> Bool {
-        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return true }
-        let values = [
-            measurement.note,
-            measurement.recordedOn.formatted(date: .numeric, time: .omitted),
-            WeightUnit.display(measurement.weightG),
-            measurement.waistMM.map { "\(Double($0) / 10) cm" } ?? "",
-        ]
-        return values.contains { $0.localizedCaseInsensitiveContains(query) }
+        guard pager.measurements.suffix(3).contains(where: { $0.id == measurement.id }) else { return }
+        Task { await pager.loadMore(context: modelContext) }
     }
 }
 
-enum HistoryPagination {
-    static let pageSize = 30
-
-    static func nextVisibleCount(current: Int, total: Int) -> Int {
-        min(current + pageSize, total)
-    }
+private struct HistoryRequest: Equatable {
+    let criteria: HistoryCriteria
+    let revision: Int
 }
 
-enum HistoryFilter: String, CaseIterable, Identifiable {
-    case all
-    case recent30Days
-    case withWaist
-    case withNote
+private struct HistorySearch: ViewModifier {
+    @Binding var text: String
+    @Binding var isPresented: Bool
 
-    var id: Self { self }
-
-    var title: String {
-        switch self {
-        case .all: "全部记录"
-        case .recent30Days: "近 30 天"
-        case .withWaist: "有腰围"
-        case .withNote: "有备注"
-        }
-    }
-
-    var symbol: String {
-        switch self {
-        case .all: "list.bullet"
-        case .recent30Days: "calendar"
-        case .withWaist: "ruler"
-        case .withNote: "note.text"
-        }
-    }
-
-    func matches(recordedOn: Date, waistMM: Int?, note: String, referenceDate: Date = .now, calendar: Calendar = .current) -> Bool {
-        switch self {
-        case .all:
-            true
-        case .recent30Days:
-            recordedOn >= (calendar.date(byAdding: .day, value: -29, to: calendar.startOfDay(for: referenceDate)) ?? .distantPast)
-        case .withWaist:
-            waistMM != nil
-        case .withNote:
-            !note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    func body(content: Content) -> some View {
+        if isPresented {
+            content.searchable(text: $text, isPresented: $isPresented, prompt: "搜索备注、日期或数值")
+        } else {
+            content
         }
     }
 }
@@ -175,22 +208,17 @@ enum HistoryFilter: String, CaseIterable, Identifiable {
 private struct MeasurementRow: View {
     let measurement: CachedMeasurement
     var body: some View {
-        VStack(alignment: .leading, spacing: 7) {
+        VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline) {
-                Text(measurement.recordedOn, format: .dateTime.year().month().day()).font(.headline)
+                Text(measurement.recordedOn, format: .dateTime.year().month().day()).font(.body)
                 Spacer()
-                Text(WeightUnit.display(measurement.weightG)).monospacedDigit().font(.title3.weight(.semibold))
+                Text(WeightUnit.display(measurement.weightG)).monospacedDigit().font(.body.weight(.semibold))
             }
-            if let waistMM = measurement.waistMM {
-                Label("腰围 \(Double(waistMM) / 10, format: .number.precision(.fractionLength(1))) cm", systemImage: "ruler")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
+            if !metadata.isEmpty {
+                Text(metadata).font(.subheadline).foregroundStyle(.secondary)
             }
             if !measurement.note.isEmpty {
-                Text(measurement.note)
-                    .font(.subheadline)
-                    .foregroundStyle(.primary)
-                    .lineLimit(2)
+                Text(measurement.note).font(.subheadline).foregroundStyle(.primary).lineLimit(1)
             }
             if let syncDescription {
                 Text(syncDescription)
@@ -199,6 +227,17 @@ private struct MeasurementRow: View {
             }
         }
         .accessibilityElement(children: .combine)
+    }
+
+    private var metadata: String {
+        var values: [String] = []
+        if let waist = measurement.waistMM {
+            values.append("腰围 \((Double(waist) / 10).formatted(.number.precision(.fractionLength(1)))) cm")
+        }
+        if let bmi = BodyMetrics.bmi(weightG: measurement.weightG, heightMM: ProfileStore.shared.profile?.heightMM) {
+            values.append("BMI \(bmi.formatted(.number.precision(.fractionLength(1))))")
+        }
+        return values.joined(separator: " · ")
     }
 
     private var syncDescription: String? {
@@ -210,35 +249,16 @@ private struct MeasurementRow: View {
     }
 }
 
-private struct MeasurementDetailView: View {
-    let measurement: CachedMeasurement
-    @Environment(\.modelContext) private var modelContext
-    @State private var showingEditor = false
-    @State private var showingConflictResolution = false
+private enum HistoryDestination: Identifiable {
+    case record(RecordingDestination)
+    case dates
+    case conflict(CachedMeasurement, SyncConflict)
 
-    private var conflict: SyncConflict? {
-        let measurementID = measurement.id
-        let descriptor = FetchDescriptor<SyncConflict>(predicate: #Predicate { $0.measurementID == measurementID })
-        return try? modelContext.fetch(descriptor).first
-    }
-
-    var body: some View {
-        Form {
-            if conflict != nil {
-                Section("同步冲突") {
-                    Text("另一台设备已更新此记录。请决定保留哪一份内容后再继续同步。")
-                    Button("处理冲突") { showingConflictResolution = true }
-                }
-            }
-            Section("体重") { Text(WeightUnit.display(measurement.weightG)) }
-            if let waist = measurement.waistMM { Section("腰围") { Text("\(Double(waist) / 10, format: .number.precision(.fractionLength(1))) cm") } }
-            if !measurement.note.isEmpty { Section("备注") { Text(measurement.note) } }
-        }
-        .navigationTitle(Text(measurement.recordedOn, format: .dateTime.year().month().day()))
-        .toolbar { ToolbarItem(placement: .primaryAction) { Button("编辑") { showingEditor = true }.disabled(conflict != nil) } }
-        .sheet(isPresented: $showingEditor) { RecordSheet(measurement: measurement) }
-        .sheet(isPresented: $showingConflictResolution) {
-            if let conflict { ConflictResolutionSheet(measurement: measurement, conflict: conflict) }
+    var id: String {
+        switch self {
+        case .dates: "dates"
+        case .record(let recording): recording.id.uuidString
+        case .conflict(let measurement, _): measurement.id.uuidString
         }
     }
 }
@@ -248,6 +268,7 @@ private struct ConflictResolutionSheet: View {
     @Environment(\.modelContext) private var modelContext
     let measurement: CachedMeasurement
     let conflict: SyncConflict
+    @State private var errorMessage: String?
 
     var body: some View {
         NavigationStack {
@@ -261,9 +282,12 @@ private struct ConflictResolutionSheet: View {
                     Text("保留本机修改会以云端的最新版本为基准重新同步，不会无提示覆盖其他设备的数据。")
                 }
             }
-            .navigationTitle("处理同步冲突")
+            .measureTrailNavigationTitle("处理同步冲突")
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("稍后处理") { dismiss() } } }
         }
+        .alert("冲突处理未完成", isPresented: Binding(get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } })) {
+            Button("好") { errorMessage = nil }
+        } message: { Text(errorMessage ?? "") }
     }
 
     @ViewBuilder
@@ -278,59 +302,69 @@ private struct ConflictResolutionSheet: View {
     }
 
     private func acceptRemote() {
-        removePendingMutations()
-        switch SyncConflictResolution.actionForAcceptingRemote(remoteWasDeleted: conflict.remoteDeletedAt != nil) {
-        case .removeLocalMeasurement:
-            modelContext.delete(measurement)
-        case .applyRemoteMeasurement:
-            measurement.weightG = conflict.remoteWeightG
-            measurement.waistMM = conflict.remoteWaistMM
-            measurement.note = conflict.remoteNote
-            measurement.version = conflict.remoteVersion
-            measurement.isDeleted = false
-            measurement.syncState = "synced"
-        default:
-            assertionFailure("采用云端版本的冲突决策无效。")
-            return
+        do {
+            try removePendingMutations()
+            switch SyncConflictResolution.actionForAcceptingRemote(remoteWasDeleted: conflict.remoteDeletedAt != nil) {
+            case .removeLocalMeasurement:
+                modelContext.delete(measurement)
+            case .applyRemoteMeasurement:
+                measurement.weightG = conflict.remoteWeightG
+                measurement.waistMM = conflict.remoteWaistMM
+                measurement.note = conflict.remoteNote
+                measurement.version = conflict.remoteVersion
+                measurement.isDeleted = false
+                measurement.syncState = "synced"
+            default:
+                assertionFailure("采用云端版本的冲突决策无效。")
+                return
+            }
+            modelContext.delete(conflict)
+            try modelContext.save()
+            dismiss()
+        } catch {
+            modelContext.rollback()
+            errorMessage = error.localizedDescription
         }
-        modelContext.delete(conflict)
-        try? modelContext.save()
-        dismiss()
     }
 
     private func keepLocal() {
-        removePendingMutations()
-        switch SyncConflictResolution.actionForKeepingLocal(operation: conflict.operation, remoteWasDeleted: conflict.remoteDeletedAt != nil, remoteVersion: conflict.remoteVersion) {
-        case .removeLocalMeasurement:
-            modelContext.delete(measurement)
-        case let .queueDelete(expectedVersion):
-            measurement.version = expectedVersion
-            measurement.isDeleted = true
-            measurement.syncState = "pendingDelete"
-            modelContext.insert(PendingMutation(operation: "deleteMeasurement", measurementID: measurement.id, recordedOn: measurement.recordedOn, expectedVersion: expectedVersion))
-        case let .queueUpsert(expectedVersion):
-            if let expectedVersion {
+        do {
+            try removePendingMutations()
+            switch SyncConflictResolution.actionForKeepingLocal(operation: conflict.operation, remoteWasDeleted: conflict.remoteDeletedAt != nil, remoteVersion: conflict.remoteVersion) {
+            case .removeLocalMeasurement:
+                modelContext.delete(measurement)
+            case let .queueDelete(expectedVersion):
                 measurement.version = expectedVersion
-            } else {
-                measurement.serverID = nil
-                measurement.version = 0
+                measurement.isDeleted = true
+                measurement.syncState = "pendingDelete"
+                modelContext.insert(PendingMutation(operation: "deleteMeasurement", measurementID: measurement.id, recordedOn: measurement.recordedOn, expectedVersion: expectedVersion))
+            case let .queueUpsert(expectedVersion):
+                if let expectedVersion {
+                    measurement.version = expectedVersion
+                } else {
+                    measurement.serverID = nil
+                    measurement.version = 0
+                }
+                measurement.isDeleted = false
+                measurement.syncState = "pending"
+                modelContext.insert(PendingMutation(operation: "upsertMeasurement", measurementID: measurement.id, recordedOn: measurement.recordedOn, expectedVersion: expectedVersion ?? 0))
+            default:
+                assertionFailure("保留本机修改的冲突决策无效。")
+                return
             }
-            measurement.isDeleted = false
-            measurement.syncState = "pending"
-            modelContext.insert(PendingMutation(operation: "upsertMeasurement", measurementID: measurement.id, recordedOn: measurement.recordedOn, expectedVersion: expectedVersion ?? 0))
-        default:
-            assertionFailure("保留本机修改的冲突决策无效。")
-            return
+            modelContext.delete(conflict)
+            try modelContext.save()
+            Task { await SyncCoordinator.shared.synchronize(context: modelContext) }
+            dismiss()
+        } catch {
+            modelContext.rollback()
+            errorMessage = error.localizedDescription
         }
-        modelContext.delete(conflict)
-        try? modelContext.save()
-        Task { await SyncCoordinator.shared.synchronize(context: modelContext) }
-        dismiss()
     }
 
-    private func removePendingMutations() {
+    private func removePendingMutations() throws {
         let measurementID = measurement.id
         let descriptor = FetchDescriptor<PendingMutation>(predicate: #Predicate { $0.measurementID == measurementID })
-        for item in (try? modelContext.fetch(descriptor)) ?? [] { modelContext.delete(item) }
+        for item in try modelContext.fetch(descriptor) { modelContext.delete(item) }
     }
 }
